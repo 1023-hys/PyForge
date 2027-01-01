@@ -883,25 +883,6 @@
       font-variant-numeric: tabular-nums;
     }
 
-    .offline-banner {
-      position: fixed;
-      z-index: 20;
-      top: 16px;
-      left: 50%;
-      width: min(calc(100% - 28px), 660px);
-      padding: 12px 16px;
-      border: 1px solid rgba(255, 201, 193, 0.34);
-      border-radius: 17px;
-      color: #ffe9e6;
-      background: rgba(94, 27, 31, 0.96);
-      box-shadow: 0 16px 40px rgba(32, 10, 14, 0.25);
-      font-size: 12px;
-      line-height: 1.6;
-      text-align: center;
-      transform: translateX(-50%);
-      backdrop-filter: blur(12px);
-    }
-
     .toast {
       position: fixed;
       z-index: 30;
@@ -1131,9 +1112,9 @@
         <div class="hero-code">&gt;_</div>
       </div>
       <div class="hero-bottom">
-        <div class="target-file" title="index.py">
+        <div class="target-file" title="同目录 index.py">
           <svg class="icon" aria-hidden="true"><use href="#i-file"/></svg>
-          <span>语言工具箱</span>
+          <span>index.py</span>
         </div>
         <div class="actions">
           <button class="btn btn-primary" id="startBtn" type="button">
@@ -1201,7 +1182,6 @@
     </footer>
   </main>
 
-  <div class="offline-banner" id="offlineBanner" role="alert" hidden></div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <script>
@@ -1231,7 +1211,6 @@
         commandInput: $('commandInput'),
         sendBtn: $('sendBtn'),
         footerState: $('footerState'),
-        offlineBanner: $('offlineBanner'),
         toast: $('toast')
       };
 
@@ -1295,6 +1274,7 @@
         es: null,
         reconnectTimer: null,
         reconnectAttempts: 0,
+        retryTimer: null,
         busyStart: false,
         busyStop: false,
         busyInput: false,
@@ -1338,8 +1318,8 @@
           elements.emptyHint.textContent = '等待脚本输出内容';
           elements.emptyState.classList.add('is-starting');
         } else if (state.statusKind === 'error' && !state.sessionId) {
-          elements.emptyTitle.textContent = '本地服务未连接';
-          elements.emptyHint.textContent = '请双击同目录的「启动语言工具箱.bat」';
+          elements.emptyTitle.textContent = '等待运行服务';
+          elements.emptyHint.textContent = '服务就绪后将自动启动 index.py';
           elements.emptyState.classList.remove('is-starting');
         } else if (state.statusKind === 'idle') {
           elements.emptyTitle.textContent = '终端已就绪';
@@ -1482,15 +1462,15 @@
         }
       };
 
-      const showOffline = (message) => {
-        elements.offlineBanner.textContent = message;
-        elements.offlineBanner.hidden = false;
-        updateEmptyState();
-      };
+      const showOffline = () => {};
+      const hideOffline = () => {};
 
-      const hideOffline = () => {
-        elements.offlineBanner.hidden = true;
-        updateEmptyState();
+      const retryService = () => {
+        clearTimeout(state.retryTimer);
+        state.retryTimer = setTimeout(() => {
+          state.retryTimer = null;
+          loadExisting(true);
+        }, 1200);
       };
 
       const showToast = (message, isError = false) => {
@@ -1536,7 +1516,11 @@
       const reconnectStream = (sessionId) => {
         if (state.sessionId !== sessionId || state.streamFinished) return;
         state.reconnectAttempts += 1;
-        showOffline('实时连接中断，正在重新连接…');
+        if (state.reconnectAttempts >= 4) {
+          state.reconnectAttempts = 0;
+          loadExisting(true);
+          return;
+        }
         state.reconnectTimer = setTimeout(() => {
           state.reconnectTimer = null;
           openStream(sessionId);
@@ -1649,12 +1633,12 @@
             await loadExisting(true);
             showToast(error.message, true);
           } else {
-            setStatus('error', '服务未连接');
+            setStatus('idle', '等待启动');
             state.running = false;
             state.stopping = false;
-            showOffline('无法连接本地服务。请双击同目录的「启动语言工具箱.bat」，再从打开的页面使用。');
-            showToast('无法连接本地服务', true);
+            showToast('启动请求未送达', true);
             updatePromptMode();
+            retryService();
           }
         } finally {
           state.busyStart = false;
@@ -1686,9 +1670,9 @@
           if (error.status === 404) {
             await loadExisting(true);
           } else {
-            showOffline('无法连接本地服务，终止请求未送达。');
+            showToast('终止请求未送达', true);
+            retryService();
           }
-          showToast(error.message, true);
         } finally {
           state.busyStop = false;
           updateControls();
@@ -1718,7 +1702,7 @@
               const latest = await jsonRequest('/api/state');
               if (latest.id === state.sessionId) applyServerState(latest);
             } catch (_) {
-              showOffline('实时连接已断开，正在重新连接…');
+              retryService();
             }
           }
         } finally {
@@ -1763,10 +1747,12 @@
       };
 
       const loadExisting = async (silent = false) => {
+        clearTimeout(state.retryTimer);
+        state.retryTimer = null;
         try {
           const data = await jsonRequest('/api/state');
           hideOffline();
-          if (data.id) {
+          if (data.id && data.running) {
             attachSession(data);
           } else {
             state.sessionId = null;
@@ -1776,6 +1762,8 @@
             state.stopping = false;
             setStatus('idle', '等待启动');
             updateControls();
+            renderNow();
+            await startProgram();
           }
           return true;
         } catch (_) {
@@ -1783,11 +1771,12 @@
           state.running = false;
           state.stopping = false;
           state.sessionId = null;
-          setStatus('error', '服务未连接');
-          showOffline('请双击同目录的「启动语言工具箱.bat」，浏览器会自动打开可用的工具页面。');
+          state.streamFinished = true;
+          setStatus('idle', '等待启动');
           updateControls();
           renderNow();
-          if (!silent) showToast('本地服务未启动', true);
+          retryService();
+          if (!silent) showToast('启动请求未送达', true);
           return false;
         }
       };
